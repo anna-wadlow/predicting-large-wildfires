@@ -1,0 +1,8 @@
+Model,accuracy,balanced accuracy,recall (large),precision (large),F1 (large),ROC-AUC,PR-AUC,precision at 20% recall
+Always predict small fire,0.98,0.5,0.0,0.0,0.0,0.5,0.02,
+Logistic: Month + Owner,0.826,0.686,0.54,0.063,0.113,0.729,0.053,
+Logistic: Month + Agency,0.849,0.632,0.407,0.056,0.099,0.702,0.05,
+Logistic Regression,0.721,0.706,0.691,0.049,0.092,0.765,0.082,0.101
+Random Forest,0.98,0.504,0.007,0.5,0.015,0.78,0.118,0.177
+XGBoost,0.852,0.709,0.56,0.076,0.135,0.798,0.122,0.201
+Neural Network,0.686,0.706,0.726,0.046,0.086,0.771,0.076,0.098

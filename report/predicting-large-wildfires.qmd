@@ -1,0 +1,258 @@
+---
+title: "Predicting Large California Wildfires at Discovery"
+subtitle: "Comparing Classifiers on Weather, Terrain, and Reporting Data"
+thanks: "Project repository available at: https://github.com/anna-wadlow/predicting-large-wildfires"
+author: "Anna Wadlow"
+date: today
+date-format: long
+format:
+  pdf:
+    fontsize: 10pt
+number-sections: true
+bibliography: references.bib
+abstract: "Most California wildfires stay small, but a few grow very large. We ask whether information known at discovery can predict which fires will reach 100 or more acres. Using 215,243 fires from 2000 to 2024, joined to weather and terrain data, we trained four classifiers and two baselines on 2000–2017, chose a model and cutoff on 2018–2020, and tested on 2021–2024. XGBoost scored highest on validation (PR-AUC 0.122, against 0.020 for random guessing), though the models were close in cross-validation. On the test years it caught 63 of 444 large fires with 11% precision, about eight times the base rate. Most large fires were still missed, and much of the signal reflects reporting patterns, not fire behavior."
+---
+
+```{python}
+#| include: false
+import pandas as pd
+from IPython.display import Markdown
+from tabulate import tabulate
+data = pd.read_csv("../data/fires_ca_clean_0024.csv")
+```
+
+```{python}
+#| include: false
+n_fires = len(data)
+n_large = (data["ge100"] == 1).sum()
+n_missing = (data["time_missing"] == True).sum()
+
+split = (data["split"]).value_counts()
+balance = data.groupby("split")["ge100"].value_counts()
+```
+
+# Problem Description and Importance {#sec-intro}
+
+When a wildfire is discovered, little information is available to guide decision-making. Some fires never grow past a fraction of an acre, while others grow to thousands of acres. This project asks whether weather, terrain, location, timing, and reporting information available at the time of discovery can predict whether a California wildfire becomes large (100+ acre final size) or small (\<100 acre final size).
+
+An early estimate of which fires will grow the largest would help fire professionals decide where to allot limited resources first. This problem is a hard test of classification methods. Large fires, as we have defined them, are rare. Small and large fires start under very similar conditions, and the final size depends heavily on events after discovery, such as wind shifts and suppression efforts. A model can look accurate while ignoring the rare class, so validation and evaluation must be appropriately chosen.
+
+We define the response variable to be $Y = 1$ if the final fire size is 100 acres or more, and $Y = 0$ otherwise. The prediction time is the moment of discovery, so we only use information known then as model inputs: location, discovery date and hour, prior-day weather, terrain, and the reporting agency and land owner. We do not use final size, containment, cause, or anything recorded after discovery.
+
+The project approach has four parts:
+
+1.  Join fire records to weather and terrain, clean the data, and split it by year into training, validation, and test sets before any modeling.
+2.  Fit two simple baseline and four classifier models, with settings chosen from time-ordered cross-validation within the training years.
+3.  Choose the final model and its cutoff value on the validation years, then evaluate on the test years once.
+4.  Interpret the final model with permutation importance and an error analysis.
+
+# Data Description {#sec-data}
+
+## Fire Records
+
+The Fire Program Analysis fire-occurrence database (FPA FOD) compiles federal, state, and local wildfire reports for the United States from 1992 to 2024 [@short2026]. Each record requires a discovery date, a final fire size in acres, and a precise point location to the closest square mile. The data compilers performed reasonable checks for error and duplicates. We keep California fires discovered from 2000 to 2024 including each fire's location, discovery date and time, final size, reporting agency, and land owner.
+
+## Weather
+
+gridMET provides daily surface weather on a grid of about 4 km ($1/24$ degree) covering the contiguous United States from 1979 to present [@abatzoglou2013; @gridmet]. For the grid cell closest to each fire, we take the measurements from the day before the fire is discovered. We include maximum temperature (converted from Kelvin to $^\circ C$), minimum relative humidity (%), wind speed (m/s), and the Energy Release Component (ERC), a fire-danger index that rises as fuels dry. We use weather from the previous day which is known before the fire starts to prevent data leakage.
+
+## Terrain
+
+The USGS 3D Elevation Program provides elevation at 1 arc-second (\~ 30 meter) resolution in 1-degree tiles [@usgs3dep]. For each fire we read the tile containing its coordinates and take the elevation of the cell at the fire's location. Fire coordinates are only precise to about a square mile, so we compute slope and aspect, the direction a hill faces, from an elevation surface smoothed with a 51 x 51 cell moving average (\~ 1.5 km). Slope in this context describes the steepness of the surrounding terrain, not of the ground at an exact point. We store aspect as northness (cosine) and eastness (sine). We confirm our calculations by comparing estimated values with known elevations at Mount Whitney, Badwater Basin, Mount Shasta, and Lake Tahoe. All comparisons fall within 31 m.
+
+## Final Dataset
+
+After cleaning (@sec-eda), the data contains $N=$ `{python} f"{n_fires:,}"` fires, of which `{python} f"{n_large:,} ({n_large/n_fires:.2%})"` are large. There are 17 predictors, listed in @tbl-predictors: 13 continuous and 4 categorical. The data have no missing values except discovery hour, which is missing for `{python} f"{n_missing:,}"` fires (`{python} f"{n_missing/n_fires:.2%}"`).
+
+| Group | Variables | Source |
+|:---------------|:--------------------------------------|:---------------|
+| Weather | Max. temp, min. humidity, wind speed, ERC | gridMET |
+| Terrain | Elevation, slope, northness, eastness | USGS 3DEP |
+| Location | Latitude, longitude | FPA FOD |
+| Time | Month (categorical), day of year (sine, cosine), discovery hour, time of day (categorical) | FPA FOD |
+| Reporting | Reporting agency (7 levels), land owner (16 levels) | FPA FOD |
+
+: Predictors used in modeling. {#tbl-predictors}
+
+# Data Exploration {#sec-eda}
+
+## Data Cleaning and Missing Values
+
+- Twenty-two fires have coordinates more than 0.1 degree (\~ 11 km) outside the California state border and are dropped.
+- Another 466 records have identical coordinates, date, size, time, owner, and agency. These may be duplicate reports or separate fires, so we keep them.
+- No fire is missing weather or terrain. Discovery time is missing for `{python} f"{n_missing:,}"` fires. We compute the hour and a four-level time of day with an "unknown" level. We fill in missing hours with the training data median during modeling and flag it with a missing indicator. County is missing for 17.4% of the training fires and is excluded. `{python} f"{(data["near_tile_edge"] == True).sum():,}"` fires lie within roughly 0.8 km of a tile edge, where smoothed slopes are less reliable. We keep and flag these.
+- Owner labels are cleaned, and any agency or owner with fewer than 100 training fires is pooled into "OTHER". We add month and a cyclic encoding for day of year so that January 1 and December 31 are close together.
+
+After cleaning, `{python} f"{n_fires:,}"` fires remain, with 23 columns: 17 predictors, 2 flags for checks, and 4 keys.
+
+## Train, Validation, Test Split
+
+We split our data by discovery year before modeling. 2000-2017 are used for training, 2018-2020 for validation, and 2021-2024 for test (@tbl-split). All exploration and modeling decisions use one only training and validation years. The test set is removed from the data as soon as the cleaned file is loaded for analysis.
+
+| Split | Years | Total Fires | Large Fires | \% Large |
+|:--------------|:--------------|:--------------|:--------------|:--------------|
+| Training | 2000-2017 | `{python} f"{split["train"]:,}"` | `{python} f"{balance["train", 1]:,}"` | `{python} f"{balance["train", 1] / split["train"]:.2%}"` |
+| Validation | 2018-2020 | `{python} f"{split["val"]:,}"` | `{python} f"{balance["val", 1]:,}"` | `{python} f"{balance["val", 1] / split["val"]:.2%}"` |
+| Test | 2021-2024 | `{python} f"{split["test"]:,}"` | `{python} f"{balance["test", 1]:,}"` | `{python} f"{balance["test", 1] / split["test"]:.2%}"` |
+
+: Time-ordered split of cleaned data. {#tbl-split}
+
+On average there are 49 small fires for every large fire in the training years (@fig-balance). A model that always predicts "small" would be 98% accurate on the training years and never find a large fire, so the accuracy metric alone cannot be used. The share of large fires changes from year to year, with no clear trend. The test years have a lower share (`{python} f"{balance["test", 1] / split["test"]:.2%}"`), which we keep in mind when comparing test results with validation results.
+
+![Left: number of small and large fires in the training years. Right: share of fires that became large, by year.](../figures/fig0_class_balance.png){#fig-balance width="100%" fig-align="left"}
+
+## Trends in Training Years
+
+Preliminary exploratory data analysis found that large fires are most common in the summer months. The share of fires that become large stays below about 1% from January through April and is roughly 2.2-2.6% from June to September.
+
+Plotting the conditions at discovery, as seen in @fig-boxplots, we see that large fires tend to start on drier, hotter days and on steeper, higher ground. The largest difference between groups is seen for ERC, minimum humidity, slope, and maximum temperature. Windspeed shows almost no difference between groups. However, even the largest differences are modest and the groups overlap heavily.
+
+![Conditions at discovery for small and large fires in the training years. Boxes show the middle 50% of fires and the line shows the median.](../figures/figB_conditions_by_class.png){#fig-boxplots width="100%" fig-align="left"}
+
+# Methods {#sec-methods}
+
+## Validation Process
+
+@fig-cv shows the validation process. Randomly splitting fires would put fires from the same years and locations in both training and scoring data, potentially inflating performance for data with structure in time and space (@roberts2017). Therefore we use time-ordered splits instead.
+
+![Time-ordered validation plan. Light blue bars show the years a model learns from, and the pink, green, and dark bars show the years it is scored on.](../figures/validation_plan.png){#fig-cv width="100%" fig-align="left"}
+
+- **Hyperparameter Tuning**: Within the training years, we use four time-ordered folds fit on the early years and scored on the next two. The fits end in 2009, 2011, 2013, and 2015. They are scored on 2010-11, 2012-13, 2014-15, 2016-17, respectively to determine the best hyperparameter choices for each model type.
+- **Model and Cutoff Choice**: The tuned models are refit on all of 2000-2017 and compared on the validation years, 2018-2020, to choose the final model and the cutoff value.
+- **Final Check**: The selected model and cutoff are applied once to the test years, 2021-2024.
+
+Imputation and scaling are refit for each fold to prevent data leakage. The test years are not used for exploration, imputation, scaling, feature selection, or tuning.
+
+## Preprocessing
+
+Continuous predictors are standardized and categorical predictors are one-hot encoded, with unseen levels ignored. As only about 2% of fires are large, every model gives each large fire a weight of about 49 times that of a small fire, the ratio of small to large fires in the training years.
+
+## Models
+
+We compare six models, from simple to flexible. For each, we say briefly how it works and why we included it.
+
+1.  **Always small.** This baseline predicts "small" for every fire. It shows why accuracy is a misleading metric when 98% of fires are small.
+2.  **Logistic regression on month and owner (or agency).** This model estimates the chance of a large fire from the fire's month and owner (or agency) alone. This is what could be predicted with no weather or terrain, so it is a floor that a useful model must beat.
+3.  **Logistic regression on all predictors.** This model gives each predictor a weight, adds up the weighted values, and converts the total into a chance of a large fire. It is simple, fast, and easy to interpret, and shows how an additive model does. Its limit is that fire growth most likely depends on a combination of predictors, which it does not fit.
+4.  **Random Forest.** This model builds many decision trees, each asking a series of yes/no questions about the predictors on random samples of the fires and predictors, and averages their votes (@breiman2001). Trees find combinations of predictors automatically, do not need scaling, and handle correlated predictors well. Averaging steadies the results when the two classes overlap heavily.
+5.  **XGBoost.** This model fits small trees one after another with each new tree focusing on the fires the earlier trees got wrong (@chen2016). This method suits rare classes and boosting is often among the strongest models on mixed tabular data.
+6.  **Small Neural Network.** This model has one hidden layer of units combining all predictors into a new feature, and the output combines those features into a score. This is a highly flexible model that learns its own combinations.
+
+## Tuning
+
+For each of the four full models, we tried every combination in a small grid and scored each with the four time-ordered folds, using PR-AUC (discussed in @sec-eval). We kept the combination with the highest average score across the folds. @tbl-tuning lists the grids and the selected settings. Each model is then refit on all training years with the selected settings.
+
+| Model | Hyperparameters Tested | Selected | CV PR-AUC |
+|:----------|:------------------------|:--------------|:----------|
+| Logistic regression | Penalty strength $C \in \{0.01, 0.1, 1, 10\}$ | $C = 10$ | 0.078 (0.018) |
+| Random forest | 300 trees; Minimum leaf size $\in \{1, 10, 50, 100\}$; Features per split $\in \{\sqrt{p}, 0.5p\}$ | Leaf size 1; $\sqrt{p}$ features | 0.082 (0.017) |
+| XGBoost | Depth $\in \{6, 8, 10\}$; Learning rate $\in \{0.01, 0.03, 0.07, 0.1\}$; Trees $\in \{200, 500\}$ | Depth 8; Rate 0.03; 200 trees | 0.096 (0.014) |
+| Neural network | Hidden units $\in \{8, 16, 32\}$; Training passes $\in \{10, 15, 30\}$ | 32 units; 30 passes | 0.091 (0.025) |
+
+: Tuning grids and selected settings. CV PR-AUC is the mean (standard deviation) across the four time-ordered folds. {#tbl-tuning}
+
+## Evaluation Metrics and Cutoff {#sec-eval}
+
+Since large fires are rare we report recall (the share of large fires caught) and precision (the share of flagged fires that are truly large). We also report ROC-AUC, which measures how well a model ranks large fires above small ones, and PR-AUC, the area under the precision-recall curve, which is more informative when the positive class is rare (@saito2015). Random guessing gives a PR-AUC equal to the share of large fires (0.020 in the validation years), so PR-AUC is our main measure for tuning and comparing models. We also report the precision each model reaches when set to catch 20% of large fires (precision at 20% recall). 
+
+To convert a score into a small/large flag, we determine a cutoff value. For a target recall, we take the highest cutoff value on the validation scores that still catches at least that share of large fires. We chose a low target of 20% so that more of the flagged fires would be truly large.
+
+## Interpretation
+
+To see which predictors the final model uses, we use permutation importance on the validation years. We shuffle one predictor at a time, five times, and record the average drop in PR-AUC. For the error analysis, we split the validation fires into those caught, missed, falsely flagged, and correctly left unflagged, and compare their median conditions.
+
+## Software and AI Use
+
+All data extraction and modeling were done in Python, with pandas [@pandas], NumPy [@harris2020], SciPy [@virtanen2020], xarray [@hoyer2017], rasterio [@rasterio], and requests [@requests] for data work. Scikit-learn [@pedregosa2011] was used for pipelines, logistic regression, the random forest, the neural network, cross-validation and metrics, XGBoost [@chen2016] for gradient boosting, and matplotlib [@hunter2007] and seaborn [@waskom2021] for figures. AI assistance was used to help write and debug the code that extracts data from the three sources and to write the README in the project repository.
+
+# Results {#sec-results}
+
+## Model Comparison on the Validation Years
+
+@tbl-metrics compares the models on the validation years (2018–2020, 26,427 fires, 541 of them large). At the default cutoff of 0.5 the models behave very differently. The random forest model almost never flags a large fire (recall 0.007), while logistic regression and the neural network flag many more (recall 0.69 and 0.73) but are right only about 5% of the time. Reported accuracy is misleading, showing that the always-small baseline has the highest accuracy (0.980), while the models that catch the most large fires have the lowest accuracy. PR-AUC and ROC-AUC, metrics that do not rely on a cutoff value, are easier to compare. All four full models beat the baseline models on PR-AUC and ROC-AUC, with XGBoost scoring the highest (PR-AUC 0.122, ROC-AUC 0.798). The random forest follows closely, with logistic regression and the neural network further behind (@fig-prcurve). We see the same order hold for precision at 20% recall: 0.201 for XGBoost, 0.177 for the random forest, and about 0.10 for the other two. The month-and-owner baseline model reaches a PR-AUC of 0.053, which is better than random guessing (0.020) but lower than any full model. This suggests that weather, terrain, and location add information beyond timing and ownership. 
+
+We should, however, not overstate the differences among the full models. In cross-validation the four models had mean PR-AUC of 0.078 to 0.096, with fold-to-fold standard deviations of 0.014 to 0.025 (@tbl-tuning), so their differences were within noise. XGBoost’s lead on the validation years is modest, and we chose it because it scored highest, not because it was clearly better.
+
+```{python}
+#| label: tbl-metrics
+#| tbl-cap: "Validation results. Accuracy, recall, and precision use the default 0.5 cutoff. Random guessing gives a PR-AUC of 0.020."
+#| echo: false
+
+metrics_tbl = pd.read_csv("../model_metrics.csv")
+cols = {
+    "Model": "Model",
+    "accuracy": "Acc.",
+    "recall (large)": "Recall",
+    "precision (large)": "Prec.",
+    "ROC-AUC": "ROC-AUC",
+    "PR-AUC": "PR-AUC",
+    "precision at 20% recall": "Prec. at 20% recall",
+}
+t = metrics_tbl[list(cols)].rename(columns=cols).set_index("Model")
+
+fmt = t.map(lambda v: "--" if pd.isna(v) else f"{v:.3f}")
+for col in ["ROC-AUC", "PR-AUC", "Prec. at 20% recall"]:
+    best = t[col].idxmax()                 # idxmax skips NaN
+    fmt.loc[best, col] = f"**{fmt.loc[best, col]}**"
+
+n = fmt.shape[1]
+md = fmt.reset_index().to_markdown(
+    index=False,
+    disable_numparse=True,
+    colalign=["left"] + ["center"] * n,
+)
+
+# relative column widths via the separator row: wide Model column, equal numeric columns
+lines = md.split("\n")
+widths = [30] + [10] * (n - 1) + [16]      # last column is wider for its longer header
+align = ["left"] + ["center"] * n
+sep = lambda w, a: ":" + "-" * (w - 1) if a == "left" else ":" + "-" * (w - 2) + ":"
+lines[1] = "|" + "|".join(sep(w, a) for w, a in zip(widths, align)) + "|"
+
+Markdown("\n".join(lines))
+```
+
+![Precision-recall curves. The dotted vertical line marks 20% recall and the dashed horizontal line shows random guessing.](../figures/pr_curves.png){#fig-prcurve width="70%" fig-align="center"}
+
+## Choosing a Cutoff
+
+The scores of small and large fires overlap heavily, so any cutoff trades caught large fires against false alarms. At the 20% recall target the XGBoost cutoff is 0.754. It flags 542 of the 26,427 validation fires, and 109 of them are large (precision 0.201). A lower cutoff that reaches 50% recall would flag 2,983 fires with a precision of 0.091, and a higher one that reaches 5% recall would flag 84 fires with a precision of 0.333. Thus, where to set the cutoff depends on the relative cost of a missed fire and a false alarm. We use the 20% target throughout.
+
+## Test Results
+
+On the test years (2021–2024, 30,680 fires), the selected model and cutoff caught 63 of the 444 large fires (@fig-confusion). The recall is 0.142 and the precision is 0.114 (63 of 554 flagged fires). The model raised 491 false alarms and missed 381 large fires. The test PR-AUC is 0.083. While precision of 0.114 is low, large fires were only 1.45% of the test years, so a flagged fire is about eight times more likely to be large than a fire picked at random. Both recall (0.142 against 0.201) and precision (0.114 against 0.201) are lower than on validation. Some drop is expected because the model and cutoff were chosen on the validation years, and the lower share of large fires in the test years also lowers precision.
+
+![Confusion matrix on the test years at the cutoff of 0.754](../figures/confusion_test.png){#fig-confusion width=4in, fig-align="center"}
+
+## Important Predictors and Error Analysis
+
+Terrain, location, and reporting information matter more to the model than single-day weather. We measured this with permutation importance on the validation years, which is the average drop in PR-AUC when one predictor is shuffled. Slope has the largest effect (0.047), followed closely by reporting agency, discovery hour, latitude, longitude, and elevation. The weather variables matter less, and wind speed and month contribute almost nothing. Permutation importance shows what the model uses, but not what causes fires to grow. Agency and discovery hour describe how a fire was reported, not how it burns.
+
+At the validation cutoff of 0.754, the model caught 109 large fires, missed 432, raised 433 false alarms, and correctly left 25,453 small fires unflagged. The caught fires and the false alarms look almost identical. They both have a median ERC of 81, a median minimum humidity of about 14%, and a median slope above 4.7 degrees. The model flags fires that start in dangerous conditions, but it cannot tell which of those fires will grow. The missed large fires start in milder conditions, with a median ERC of 68.5 and a slope of 2.2 degrees, closer to the 62 and 1.1 degrees of correctly classified small fires. At the time of discovery, these fires look like small ones.
+
+The model errors seem to follow reporting patterns. Of the 304 large fires reported by state, county, and local agencies, only 14% were caught, compared with 25 to 31% for BLM, the Forest Service, and the National Park Service.
+
+**Examples.**  The lowest-scoring missed fire was a Forest Service fire in July 2018 that started with an ERC of 99, minimum humidity of 14.1%, and slope of 6.0 degrees. These conditions are at least as dangerous as those of the fires the model caught (median ERC 81, humidity 14.6%), yet it scored 0.02. The highest-scoring false alarm was a state, county, or local agency fire in September 2020 with no recorded discovery hour, ERC 71, minimum humidity 10.4%, and a 16.8-degree slope, which scored 0.83.
+
+# Limitations and Extensions {#sec-conclusion}
+
+## Limitations
+
+The final fire size largely depends on events after discovery, such as wind shifts and fire suppression efforts, which a model trained on discovery-time data cannot see. Beyond this, several other weaknesses limit this study.
+
+*   Most large fires are missed. At the chosen cutoff, the model caught about one in five large fires on validation years, and about one in seven on test years.
+*   The reporting patterns carry signal. Agency, owner, and discovery time describe record keeping, rather than fire characteristics. That part of the signal may not carry over to future years or new places.
+*   The weather and terrain measurements have limitations. Weather is a single-day value on a 4 km grid, fire locations are precise only to a square mile, and slope is smoothed over about 1.5 km.
+
+A tool like this could influence where firefighting resources go, but there are ethical considerations. A false alarm could send resources to a fire that stays small, and a miss leaves a growing fire without the needed attention. Because the model leans on reporting patterns that differ across agencies, it could treat fires unevenly depending on who reports them. It should support the judgment of fire professionals and should not replace it.
+
+## Extensions
+
+We propose two extensions to this study that could improve the predictive power.
+
+* **Fuel and vegetation.** We propose adding data describing what is available to burn at each location, using versions from
+before each fire so that nothing from the future leaks in.
+* **Recent weather and drought.** We would like to add data from the past weeks of weather, not only the day before.
+
+
+# References {#sec-ref}
